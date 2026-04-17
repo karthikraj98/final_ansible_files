@@ -1,0 +1,294 @@
+---
+- name: Install Odoo 17 on multiple servers
+  hosts: all
+  become: yes
+
+  vars:
+    odoo_user: "{{ ansible_user }}"
+    odoo_service: odoo17
+    odoo_version: 17.0
+    odoo_root: /odoo17
+    odoo_install_dir: /odoo17
+    odoo_venv_dir: /odoo17/venv
+    addons_path: /odoo17/addons
+    odoo_config: /odoo17/odoo.conf
+    odoo_log_file: /odoo17/odoo.log
+    odoo_port: 7171
+    admin_password: admin@123
+    github_token: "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"
+    enterprise_repo: "https://{{ github_token }}@github.com:karthikraj98/store-addons.git"
+
+  tasks:
+
+    - name: Install required packages
+      apt:
+        update_cache: yes
+        name:
+          - git
+          - ca-certificates
+          - python3.11
+          - python3.11-venv
+          - python3.11-dev
+          - python3-pip
+          - build-essential
+          - wget
+          - libpq-dev
+          - node-less
+          - libjpeg-dev
+          - libxml2-dev
+          - libxslt1-dev
+          - zlib1g-dev
+          - libsasl2-dev
+          - libldap2-dev
+          - libffi-dev
+          - libssl-dev
+          - wkhtmltopdf
+          - postgresql
+          - nginx
+        state: present
+
+    - name: Ensure services started
+      service:
+        name: "{{ item }}"
+        state: started
+        enabled: yes
+      loop:
+        - postgresql
+        - nginx
+
+    - name: Create root Odoo directory
+      file:
+        path: "{{ odoo_root }}"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: "0755"
+
+    - name: Ensure Odoo install directory is clean
+      file:
+        path: "{{ odoo_install_dir }}"
+        state: absent
+
+    - name: Clone Odoo 17 from GitHub with buffer fix
+      become: yes
+      git:
+        repo: https://github.com/odoo/odoo.git
+        dest: "{{ odoo_install_dir }}"
+        version: "{{ odoo_version }}"
+        depth: 1
+        update: yes
+
+    - name: Create log file
+      file:
+        path: "{{ odoo_log_file }}"
+        state: touch
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: "0644"
+
+    - name: Create Python virtual environment
+      command: python3.11 -m venv "{{ odoo_venv_dir }}"
+      args:
+        creates: "{{ odoo_venv_dir }}"
+
+    - name: Fix ownership of venv
+      file:
+        path: "{{ odoo_venv_dir }}"
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        recurse: yes
+
+    - name: Install python requirements
+      pip:
+        requirements: "{{ odoo_install_dir }}/requirements.txt"
+        virtualenv: "{{ odoo_venv_dir }}"
+
+    - name: Create Odoo configuration
+      copy:
+        dest: "{{ odoo_config }}"
+        content: |
+          [options]
+          admin_passwd = {{ admin_password }}
+          addons_path = {{ addons_path }}
+          #data_dir = /home/odoo
+          db_host = False
+          db_port = False
+          db_user = {{ db_user }}
+          db_password = {{ db_password }}
+          logfile = {{ odoo_log_file }}
+          xmlrpc_port = {{ odoo_port }}
+          workers = 12
+          max_cron_threads = 1
+          limit_memory_soft = 1073741824
+          limit_memory_hard = 1573741824
+          limit_time_cpu = 3600
+          limit_time_real = 3600
+        owner: "{{ odoo_user }}"
+        group: "{{ odoo_user }}"
+        mode: "0644"
+
+    - name: Create PostgreSQL user
+      shell: |
+        sudo -u postgres psql -tc "SELECT 1 FROM pg_roles WHERE rolname='{{ db_user }}'" | grep -q 1 || sudo -u postgres createuser {{ db_user }}
+
+    - name: Set PostgreSQL user password
+      shell: |
+        sudo -u postgres psql -c "ALTER USER {{ db_user }} WITH PASSWORD '{{ db_password }}';"
+
+    - name: Grant PostgreSQL privileges to user
+      shell: |
+        sudo -u postgres psql -c "ALTER USER {{ db_user }} WITH SUPERUSER;"
+        sudo -u postgres psql -c "ALTER USER {{ db_user }} WITH CREATEROLE;"
+        sudo -u postgres psql -c "ALTER USER {{ db_user }} WITH CREATEDB;"
+        sudo -u postgres psql -c "ALTER USER {{ db_user }} WITH REPLICATION;"
+        sudo -u postgres psql -c "ALTER USER {{ db_user }} WITH BYPASSRLS;"
+
+    - name: Create PostgreSQL database
+      become: yes
+      shell: |
+       sudo -u postgres psql -lqt | cut -d \| -f 1 | grep -qw {{ db_name }} || sudo -u postgres createdb -O {{ db_user }} {{ db_name }}
+
+    - name: Configure PostgreSQL performance settings
+      blockinfile:
+        path: "/etc/postgresql/14/main/postgresql.conf"
+        marker: "# {mark} ANSIBLE ODOO SETTINGS"
+        block: |
+
+          # CONNECTIONS
+          max_connections = 60
+          superuser_reserved_connections = 5
+
+          # MEMORY
+          shared_buffers = 4GB
+          effective_cache_size = 12GB
+          work_mem = 16MB
+          maintenance_work_mem = 1GB
+          wal_buffers = 16MB
+
+          # WAL & CHECKPOINT
+          synchronous_commit = on
+          full_page_writes = on
+          checkpoint_timeout = 15min
+          checkpoint_completion_target = 0.9
+          max_wal_size = 8GB
+          min_wal_size = 2GB
+
+          # IO
+          effective_io_concurrency = 200
+          random_page_cost = 1.1
+
+          # AUTOVACUUM
+          autovacuum = on
+          autovacuum_max_workers = 4
+          autovacuum_naptime = 30s
+          autovacuum_vacuum_scale_factor = 0.05
+          autovacuum_analyze_scale_factor = 0.02
+          autovacuum_vacuum_cost_limit = 2000
+          log_autovacuum_min_duration = 250ms
+
+          # TIMEOUTS
+          idle_in_transaction_session_timeout = 10min
+
+          # PERFORMANCE
+          jit = off
+
+    - name: Change PostgreSQL authentication from peer to md5
+      become: yes
+      lineinfile:
+        path: /etc/postgresql/14/main/pg_hba.conf
+        regexp: '^local\s+all\s+all\s+peer'
+        line: 'local   all             all                                     md5'
+
+    - name: Restart PostgreSQL
+      become: yes
+      service:
+        name: postgresql
+        state: restarted
+
+    - name: Wait for PostgreSQL to start
+      wait_for:
+        port: 5432
+        host: 127.0.0.1
+        delay: 5
+        timeout: 60
+
+    - name: Initialize Odoo database
+      become_user: "{{ ansible_user }}"
+      shell: |
+        {{ odoo_venv_dir }}/bin/python {{ odoo_install_dir }}/odoo-bin \
+        -c {{ odoo_config }} \
+        -d {{ db_name }} \
+        -i base \
+        --without-demo=all \
+        --stop-after-init
+
+    - name: Create systemd service
+      copy:
+        dest: /etc/systemd/system/{{ odoo_service }}.service
+        content: |
+          [Unit]
+          Description=Odoo 17
+          Requires=postgresql.service
+          After=network.target postgresql.service
+
+          [Service]
+          Type=simple
+          User={{ odoo_user }}
+          Group={{ odoo_user }}
+          ExecStart={{ odoo_venv_dir }}/bin/python {{ odoo_install_dir }}/odoo-bin -c {{ odoo_config }}
+          Restart=always
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Reload systemd
+      command: systemctl daemon-reload
+
+    - name: Start Odoo
+      systemd:
+        name: "{{ odoo_service }}"
+        enabled: yes
+        state: restarted
+
+    - name: Configure Nginx
+      copy:
+        dest: /etc/nginx/sites-available/odoo17
+        content: |
+          upstream odoo {
+            server 127.0.0.1:{{ odoo_port }};
+          }
+
+          server {
+            listen 80;
+            server_name {{ ansible_host }};
+
+            proxy_read_timeout 720s;
+            proxy_connect_timeout 720s;
+            proxy_send_timeout 720s;
+
+            client_max_body_size 200M;
+
+            location / {
+                proxy_pass http://odoo;
+                proxy_set_header Host $host;
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                proxy_set_header X-Forwarded-Proto $scheme;
+             }
+
+            location /longpolling {
+                proxy_pass http://127.0.0.1:8072;
+             }
+          }
+
+    - name: Enable Nginx site
+      file:
+        src: /etc/nginx/sites-available/odoo
+        dest: /etc/nginx/sites-enabled/odoo
+        state: link
+        force: yes
+
+    - name: Restart Nginx
+      service:
+        name: nginx
+        state: restarted
