@@ -1,0 +1,148 @@
+---
+- name: Smart Odoo Module Upgrade (No Change = No Upgrade)
+  hosts: all
+  become: yes
+
+  vars_files:
+  - secrets.yml
+
+  vars:
+    odoo_user: "{{ ansible_user }}"
+    odoo_service: odoo17
+    odoo_path: /odoo17
+    addons_dir: /odoo17/custom_addons
+    odoo_conf: /odoo17/odoo.conf
+    #github_token: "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"
+    repo_url: "https://{{ github_token }}@github.com/karthikraj98/ho.git"
+    branch: "main"
+
+  tasks:
+
+    - name: Ensure custom_addons directory exists
+      file:
+        path: "{{ addons_dir }}"
+        state: directory
+        owner: "{{ odoo_user }}"
+        group: "{{ odoo_user }}"
+        mode: "0755"
+
+    - name: Ensure .ssh directory exists
+      file:
+        path: "/home/{{ odoo_user }}/.ssh"
+        state: directory
+        owner: "{{ odoo_user }}"
+        group: "{{ odoo_user }}"
+        mode: "0700"
+
+    - name: Check if repo already exists
+      stat:
+        path: "{{ addons_dir }}/.git"
+      register: git_repo
+
+    - name: Clone repo (first time)
+      git:
+        repo: "{{ repo_url }}"
+        dest: "{{ addons_dir }}"
+        version: "{{ branch }}"
+      when: not git_repo.stat.exists
+
+    - name: Get old commit
+      shell: cd {{ addons_dir }} && git rev-parse HEAD
+      register: old_commit
+      when: git_repo.stat.exists
+
+    - name: Pull latest code
+      git:
+        repo: "{{ repo_url }}"
+        dest: "{{ addons_dir }}"
+        version: "{{ branch }}"
+        update: yes
+        force: yes
+      when: git_repo.stat.exists
+
+    - name: Get new commit
+      shell: cd {{ addons_dir }} && git rev-parse HEAD
+      register: new_commit
+      when: git_repo.stat.exists
+
+    - name: Set code change flag
+      set_fact:
+        code_changed: "{{ old_commit.stdout != new_commit.stdout }}"
+      when: git_repo.stat.exists
+
+    - name: First run - get all modules
+      shell: ls {{ addons_dir }}/CMR-HO
+      register: all_modules
+      when: not git_repo.stat.exists
+
+    - name: Set modules for first run
+      set_fact:
+        changed_modules: "{{ all_modules.stdout_lines }}"
+      when: not git_repo.stat.exists
+
+    - name: Stop if no code changes detected
+      meta: end_play
+      when: git_repo.stat.exists and not code_changed
+
+    - name: Get changed files
+      shell: |
+        cd {{ addons_dir }} && git diff --name-only {{ old_commit.stdout }} {{ new_commit.stdout }}
+      register: changed_files
+      when: code_changed
+
+    - name: Debug changed files
+      debug:
+        var: changed_files.stdout_lines
+      when: code_changed
+
+    - name: Extract changed modules (robust)
+      set_fact:
+        changed_modules: "{{ changed_files.stdout_lines | map('regex_replace', '^.*/([^/]+)/.*$', '\\1') | list | unique }}"
+      when: code_changed
+
+    - name: Debug changed modules
+      debug:
+        var: changed_modules
+
+    - name: Ensure addons_path is correct
+      lineinfile:
+        path: "{{ odoo_conf }}"
+        regexp: '^addons_path\s*='
+        line: "addons_path = {{ odoo_path }}/addons,{{ addons_dir }}/CMR-HO"
+        backup: yes
+
+    - name: Install required Python libraries
+      pip:
+        name:
+          - odfpy
+          - pandas
+          - openpyxl
+          - phonenumbers
+          - pyjwt
+          - xlrd
+          - xlsxwriter
+          - qrcode
+          - vobject
+        virtualenv: "{{ odoo_path }}/venv"
+
+    - name: Upgrade changed modules (show file + module)
+      shell: |
+        sudo -u {{ odoo_user }} {{ odoo_path }}/venv/bin/python {{ odoo_path }}/odoo-bin \
+        -c {{ odoo_conf }} \
+        -d {{ db_name }} \
+        -u {{ item | regex_replace('^[^/]+/([^/]+)/.*$', '\\1') }} \
+        --xmlrpc-port=7777 \
+        --stop-after-init
+      args:
+        chdir: "{{ odoo_path }}"
+      loop: "{{ changed_files.stdout_lines }}"
+      loop_control:
+        label: "{{ item }}"
+      register: upgrade_results
+      when: changed_files.stdout_lines | length > 0
+
+    - name: Restart Odoo service
+      systemd:
+        name: "{{ odoo_service }}"
+        state: restarted
+      when: changed_modules | length > 0

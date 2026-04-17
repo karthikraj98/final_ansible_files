@@ -1,0 +1,140 @@
+---
+- name: Deploy and Install Odoo Custom Modules
+  hosts: all
+  become: yes
+
+  vars_files:
+  - secrets.yml
+
+  vars:
+    odoo_user: "{{ ansible_user }}"
+    odoo_service: odoo17
+    odoo_path: /odoo17
+    enterprise_addons: /odoo17/enterprise
+    addons_dir: /odoo17/custom_addons
+    odoo_conf: /odoo17/odoo.conf
+
+    #github_token: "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"
+    repo_url: "https://{{ github_token }}@github.com/karthikraj98/ho.git"
+
+    modules_to_install:
+      - sale_management
+      - mail
+      - contacts
+      - website
+      - purchase
+      - stock
+      - mrp
+      - approvals
+      - point_of_sale
+      - account_accountant
+      - admin_panel_dashboard
+      - Birthday_Wishes
+      - checklist_cmr
+      - cmr_customizations
+      - cmr_new_recruitments
+      - Custom-Header
+      - dynamic_label
+      - get_journal_entries
+      - gift_voucher_custom
+      - hr_customizations
+      - hsn_code_automation_management
+      - integration_admin_panel
+      - internal_purchase_indent
+      - nhcl_ho_store_cmr_integration
+      - nhcl_pos_bi_multi_barcode_for_product
+      - odoo_rest_nhcl
+      - product_sequence
+      - pways_hr_sepration_management
+      - hr_recruitment_survey
+      - report_pdf_options
+      - server_action_mass_edit
+      - stock_inventory_count_tus
+      - transport_dashboard
+      - user_implementation
+
+  tasks:
+
+    - name: Ensure custom_addons directory exists
+      file:
+        path: "{{ addons_dir }}"
+        state: directory
+        owner: "{{ odoo_user }}"
+        group: "{{ odoo_user }}"
+        mode: "0755"
+
+    - name: Pull latest custom addons from GitHub
+      git:
+        repo: "{{ repo_url }}"
+        dest: "{{ addons_dir }}"
+        version: main
+        update: yes
+        force: yes
+
+    - name: Fix ownership of custom_addons
+      file:
+        path: "{{ addons_dir }}"
+        owner: "{{ odoo_user }}"
+        group: "{{ odoo_user }}"
+        recurse: yes
+
+    - name: Ensure custom_addons is in addons_path
+      lineinfile:
+        path: "{{ odoo_conf }}"
+        regexp: '^addons_path\s*='
+        line: "addons_path = {{ enterprise_addons }}/enterprise_addons_17,{{ odoo_path }}/addons,{{ addons_dir }}/CMR-HO"
+        backup: yes
+
+    - name: Restart Odoo before installing modules
+      systemd:
+        name: "{{ odoo_service }}"
+        state: restarted
+
+    - name: Install Python libraries required by custom modules
+      pip:
+        name:
+          - odfpy
+          - wheel
+          - pandas
+          - openpyxl
+          - phonenumbers
+          - pyjwt
+          - xlrd
+          - xlsxwriter
+          - qrcode
+          - vobject
+          - psycopg2
+          - lxml
+          - pillow
+          - reportlab
+          - requests
+          - markupsafe
+        virtualenv: "{{ odoo_path }}/venv"
+
+    - name: Install Odoo modules
+      shell: |
+        sudo -u {{ odoo_user }} {{ odoo_path }}/venv/bin/python {{ odoo_path }}/odoo-bin \
+        -c {{ odoo_conf }} \
+        -d {{ db_name }} \
+        -i {{ item }} \
+        --xmlrpc-port=7777 \
+        --stop-after-init
+      args:
+        chdir: "{{ odoo_path }}"
+      loop: "{{ modules_to_install }}"
+
+    - name: Upgrade base module after all installations
+      shell: |
+        sudo -u {{ odoo_user }} {{ odoo_path }}/venv/bin/python {{ odoo_path }}/odoo-bin \
+        -c {{ odoo_conf }} \
+        -d {{ db_name }} \
+        -u base \
+        --xmlrpc-port=7777 \
+        --stop-after-init
+      args:
+        chdir: "{{ odoo_path }}"
+
+    - name: Final restart of Odoo service
+      systemd:
+        name: "{{ odoo_service }}"
+        state: restarted
